@@ -18,7 +18,9 @@ const WEBHOOK_SECRET = 'trolley-webhook-secret';
 function fakeTrolleyApi() {
   const calls = [];
   let fail = false;
+  let start = 'ok'; // or 'timeout' (starts, but the answer is lost), 'no_funds' (refused, stays open)
   let batchSeq = 0;
+  const batches = new Map(); // id -> status
   const fetch = async (url, init) => {
     const path = new URL(url).pathname;
     const body = init.body ? JSON.parse(init.body) : null;
@@ -27,12 +29,21 @@ function fakeTrolleyApi() {
     if (path === '/v1/recipients') return Response.json({ ok: true, recipient: { id: `R-${body.referenceId.slice(-6)}`, status: 'incomplete' } });
     if (path === '/v1/batches') {
       batchSeq += 1;
+      batches.set(`B-${batchSeq}`, 'open');
       return Response.json({ ok: true, batch: { id: `B-${batchSeq}`, payments: { payments: body.payments.map((p, i) => ({ id: `P-${batchSeq}-${i}`, externalId: p.externalId })) } } });
     }
-    if (path.endsWith('/start-processing')) return Response.json({ ok: true });
-    return new Response('{}', { status: 404 });
+    const id = path.split('/')[3];
+    if (!batches.has(id)) return new Response(JSON.stringify({ ok: false, errors: [{ code: 'not_found', message: 'Object not found' }] }), { status: 404 });
+    if (path.endsWith('/start-processing')) {
+      if (batches.get(id) !== 'open') return new Response(JSON.stringify({ ok: false, errors: [{ message: 'Invalid status' }] }), { status: 409 });
+      if (start === 'no_funds') return new Response(JSON.stringify({ ok: false, errors: [{ message: 'Insufficient funds' }] }), { status: 400 });
+      batches.set(id, 'processing');
+      if (start === 'timeout') throw new DOMException('The operation timed out', 'TimeoutError');
+    }
+    return Response.json({ ok: true, batch: { id, status: batches.get(id) } });
   };
-  return { fetch, calls, setFail: (v) => (fail = v) };
+  const count = (method, path) => calls.filter((x) => x.method === method && x.path === path).length;
+  return { fetch, calls, batches, count, setFail: (v) => (fail = v), setStart: (v) => (start = v) };
 }
 
 let app;
@@ -161,4 +172,54 @@ test('if Trolley refuses the batch, every earning goes back to available', async
   const res = await call('post', '/payouts/run');
   assert.equal(res.status, 502);
   assert.deepEqual(await balance(c), { currency: 'USD', pending: 0, available: 5000, inPayout: 0, paid: 0 });
+});
+
+test("if Trolley starts the batch but its answer is lost, nobody is paid twice", async () => {
+  const c = await creator();
+  await earn(c, 'z1', 5000);
+  await ageEarnings();
+  api.setStart('timeout');
+  const res = await call('post', '/payouts/run');
+  assert.equal(res.status, 502);
+  assert.equal(res.body.error.code, 'batch_unconfirmed');
+  assert.equal((await balance(c)).inPayout, 5000, 'the earning stays claimed');
+
+  api.setStart('ok');
+  const next = await call('post', '/payouts/run');
+  assert.equal(next.status, 200);
+  assert.deepEqual([next.body.payouts, next.body.unconfirmedBatches], [[], []]);
+  assert.equal(api.count('POST', '/v1/batches'), 1, 'no second batch');
+  assert.equal(api.count('POST', '/v1/batches/B-1/start-processing'), 1, 'a running batch is not started again');
+
+  const [payout] = (await call('get', '/payouts')).body.payouts;
+  assert.equal((await trolleyWebhook({ id: payout.trolleyPaymentId, externalId: payout._id, status: 'processed' })).body.outcome, 'paid');
+  assert.equal((await balance(c)).paid, 5000);
+});
+
+test('if the account is short of funds, the next run starts the same batch', async () => {
+  const c = await creator();
+  await earn(c, 'z1', 5000);
+  await ageEarnings();
+  api.setStart('no_funds');
+  assert.equal((await call('post', '/payouts/run')).body.error.code, 'batch_unconfirmed');
+  const stillShort = await call('post', '/payouts/run');
+  assert.deepEqual(stillShort.body.unconfirmedBatches, [{ batchId: 'B-1', reason: 'Insufficient funds' }]);
+
+  api.setStart('ok');
+  assert.deepEqual((await call('post', '/payouts/run')).body.unconfirmedBatches, []);
+  assert.equal(api.batches.get('B-1'), 'processing');
+  assert.equal(api.count('POST', '/v1/batches'), 1, 'no second batch');
+  assert.equal((await balance(c)).inPayout, 5000);
+});
+
+test("a batch Trolley can't find is reported and its earnings stay held", async () => {
+  const c = await creator();
+  await earn(c, 'z1', 5000);
+  await ageEarnings();
+  api.setStart('no_funds');
+  await call('post', '/payouts/run');
+  api.batches.clear();
+  const res = await call('post', '/payouts/run');
+  assert.deepEqual(res.body.unconfirmedBatches, [{ batchId: 'B-1', reason: 'Object not found' }]);
+  assert.equal((await balance(c)).inPayout, 5000);
 });

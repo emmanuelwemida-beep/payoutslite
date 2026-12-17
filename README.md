@@ -27,7 +27,7 @@ stateDiagram-v2
 - **Minimum payout:** creators below `MINIMUM_PAYOUT` roll over to the next run
 - **One batch per run:** every eligible creator is paid in a single Trolley batch, started immediately
 - **No double payouts:** each earning is claimed with a conditional update, so two runs at the same time can't pay the same earning twice
-- **Safe failure:** if Trolley refuses the batch, every claimed earning goes straight back to `available`
+- **Safe failure:** if Trolley refuses to create the batch, every claimed earning goes straight back to `available`. If the batch exists but Trolley doesn't confirm it started (a timeout, or not enough funds), its earnings stay held and the next run checks that same batch instead of paying again
 - **Webhook settlement:** Trolley's signed webhooks (HMAC-SHA256 with a 15-minute window) mark payouts paid, or return failed ones to the creator's balance with the reason
 - **Creator onboarding:** one call creates the Trolley recipient and returns a signed link to Trolley's widget for payout method and tax details
 - **Balances at a glance:** pending, available, in payout and paid, per creator
@@ -69,7 +69,7 @@ All `/api` routes take `x-api-key`. Amounts are in cents.
 | GET | `/api/creators/:id/balance` | `{ pending, available, inPayout, paid }` |
 | GET | `/api/creators/:id/earnings` | Their earnings |
 | POST | `/api/earnings` | Record an earning: `{ creatorId, externalId, amount, source? }` |
-| POST | `/api/payouts/run` | Pay everyone due; returns payouts and who was skipped and why |
+| POST | `/api/payouts/run` | Pay everyone due; returns payouts, who was skipped and why, and `unconfirmedBatches` that need a look in Trolley |
 | GET | `/api/payouts?status=` | Payouts: processing, paid or failed |
 | POST | `/webhooks/trolley` | Trolley payment updates (signature checked) |
 
@@ -79,7 +79,7 @@ All `/api` routes take `x-api-key`. Amounts are in cents.
 npm test
 ```
 
-7 integration tests against a throwaway in-memory MongoDB and a fake Trolley API check request signing, onboarding links, idempotent earnings, the refund window, minimums, batching, webhook settlement (paid, returned, replayed, forged) and recovery when Trolley refuses a batch.
+10 integration tests against a throwaway in-memory MongoDB and a fake Trolley API check request signing, onboarding links, idempotent earnings, the refund window, minimums, batching, webhook settlement (paid, returned, replayed, forged) and recovery when Trolley refuses a batch or never confirms that it started.
 
 ## Run with Docker
 

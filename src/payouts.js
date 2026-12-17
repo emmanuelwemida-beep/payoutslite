@@ -1,6 +1,7 @@
 const config = require('./config');
 const { Creator, Earning, Payout } = require('./models');
 const { HttpError, conflict, notFound } = require('./errors');
+const { logger } = require('./logger');
 
 async function recordEarning({ creatorId, externalId, amount, source }) {
   const creator = await Creator.findById(creatorId);
@@ -44,12 +45,42 @@ async function balance(creatorId) {
   return { currency: config.currency, pending, available, inPayout, paid };
 }
 
+/** Starts a saved batch. Returns false if Trolley left it open, for example while the account is short of funds. */
+async function startBatch(trolley, batchId) {
+  if ((await trolley.startBatch(batchId)) === 'open') return false;
+  await Payout.updateMany({ trolleyBatchId: batchId }, { $set: { batchStartedAt: new Date() } });
+  return true;
+}
+
+/**
+ * Checks batches that an earlier run created but couldn't confirm as started, and starts any still open.
+ * Their earnings stay claimed until a webhook settles them: releasing them here could pay a creator twice.
+ */
+async function recheckBatches(trolley) {
+  const batchIds = await Payout.distinct('trolleyBatchId', { status: 'processing', trolleyBatchId: { $ne: null }, batchStartedAt: null });
+  const unconfirmed = [];
+  for (const batchId of batchIds) {
+    try {
+      if ((await trolley.batchStatus(batchId)) !== 'open') {
+        await Payout.updateMany({ trolleyBatchId: batchId }, { $set: { batchStartedAt: new Date() } });
+      } else if (!(await startBatch(trolley, batchId))) {
+        unconfirmed.push({ batchId, reason: 'Trolley left the batch open.' });
+      }
+    } catch (err) {
+      logger.warn({ err, batchId }, 'Could not confirm a Trolley batch');
+      unconfirmed.push({ batchId, reason: err.message });
+    }
+  }
+  return unconfirmed;
+}
+
 /**
  * Pays every creator whose available balance is at least the minimum, in one Trolley batch.
  * Earnings are claimed one document at a time with a status condition, so two runs at once
  * can never put the same earning in two payouts.
  */
 async function runPayouts(trolley, now = new Date()) {
+  const unconfirmedBatches = await recheckBatches(trolley);
   const due = await Earning.distinct('creator', { status: 'unpaid', availableAt: { $lte: now } });
   const prepared = [];
   const skipped = [];
@@ -70,7 +101,7 @@ async function runPayouts(trolley, now = new Date()) {
     let amount = 0;
     let count = 0;
     for (const { _id } of candidates) {
-      const claimed = await Earning.findOneAndUpdate({ _id, status: 'unpaid' }, { $set: { status: 'in_payout', payout: payout._id } }, { new: true });
+      const claimed = await Earning.findOneAndUpdate({ _id, status: 'unpaid' }, { $set: { status: 'in_payout', payout: payout._id } }, { returnDocument: 'after' });
       if (claimed) {
         amount += claimed.amount;
         count += 1;
@@ -88,10 +119,11 @@ async function runPayouts(trolley, now = new Date()) {
     prepared.push({ payout, creator });
   }
 
-  if (!prepared.length) return { payouts: [], skipped };
+  if (!prepared.length) return { payouts: [], skipped, unconfirmedBatches };
 
+  let batch;
   try {
-    const batch = await trolley.payBatch({
+    batch = await trolley.createBatch({
       description: `Creator payouts ${now.toISOString().slice(0, 10)}`,
       payments: prepared.map(({ payout, creator }) => ({
         recipientId: creator.trolleyRecipientId,
@@ -106,15 +138,26 @@ async function runPayouts(trolley, now = new Date()) {
       await Payout.updateOne({ _id: payout._id }, { $set: { trolleyBatchId: batch.batchId, trolleyPaymentId: payment?.id || null } });
     }
   } catch (err) {
-    // Nothing was sent: put every claimed earning back so the next run can pay it.
+    // The batch was never started, so no money moved: put every claimed earning back for the next run.
+    // Payouts are closed first, so recheckBatches can't start a batch whose earnings were released.
     const ids = prepared.map(({ payout }) => payout._id);
-    await Earning.updateMany({ payout: { $in: ids } }, { $set: { status: 'unpaid', payout: null } });
     await Payout.updateMany({ _id: { $in: ids } }, { $set: { status: 'failed', failureReason: err.message } });
+    await Earning.updateMany({ payout: { $in: ids } }, { $set: { status: 'unpaid', payout: null } });
     throw err;
   }
 
+  // From here the batch may be paid even if Trolley's answer is an error or never arrives.
+  let problem = 'Trolley left the batch open.';
+  const started = await startBatch(trolley, batch.batchId).catch((err) => {
+    problem = err.message;
+    return false;
+  });
+  if (!started) {
+    throw new HttpError(502, 'batch_unconfirmed', `Trolley did not confirm that batch ${batch.batchId} started: ${problem} Its earnings stay in the payout, and the next run checks it again.`);
+  }
+
   const payouts = await Payout.find({ _id: { $in: prepared.map((p) => p.payout._id) } });
-  return { payouts, skipped };
+  return { payouts, skipped, unconfirmedBatches };
 }
 
 const PAID = ['processed', 'completed', 'paid'];
@@ -127,7 +170,7 @@ async function paymentUpdated(payment) {
   if (!payout) return 'unknown_payment';
 
   if (PAID.includes(status)) {
-    const done = await Payout.findOneAndUpdate({ _id: payout._id, status: 'processing' }, { $set: { status: 'paid', paidAt: new Date() } }, { new: true });
+    const done = await Payout.findOneAndUpdate({ _id: payout._id, status: 'processing' }, { $set: { status: 'paid', paidAt: new Date() } }, { returnDocument: 'after' });
     if (done) await Earning.updateMany({ payout: payout._id, status: 'in_payout' }, { $set: { status: 'paid' } });
     return done ? 'paid' : 'already_final';
   }
@@ -135,7 +178,7 @@ async function paymentUpdated(payment) {
     const failed = await Payout.findOneAndUpdate(
       { _id: payout._id, status: 'processing' },
       { $set: { status: 'failed', failureReason: String(payment.returnedReason || payment.failureReason || status).slice(0, 200) } },
-      { new: true }
+      { returnDocument: 'after' }
     );
     if (failed) await Earning.updateMany({ payout: payout._id, status: 'in_payout' }, { $set: { status: 'unpaid', payout: null } });
     return failed ? 'failed' : 'already_final';

@@ -43,6 +43,7 @@ const Payout = model(
       status: { type: String, enum: ['processing', 'paid', 'failed'], default: 'processing', index: true },
       trolleyBatchId: { type: String, default: null },
       trolleyPaymentId: { type: String, default: null, index: true },
+      batchStartedAt: { type: Date, default: null }, // null until Trolley confirms the batch started
       failureReason: { type: String, default: null },
       paidAt: { type: Date, default: null },
     },

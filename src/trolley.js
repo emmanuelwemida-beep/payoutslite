@@ -39,8 +39,8 @@ function createTrolley({ accessKey, secretKey, webhookSecret, baseUrl, widgetUrl
       return d.recipient || d;
     },
 
-    /** One batch with one payment per creator, started straight away. */
-    async payBatch({ payments, description }) {
+    /** Creates one batch with one payment per creator. No money moves until startBatch. */
+    async createBatch({ payments, description }) {
       const created = await call('POST', '/v1/batches', {
         description,
         payments: payments.map((p) => ({
@@ -52,9 +52,22 @@ function createTrolley({ accessKey, secretKey, webhookSecret, baseUrl, widgetUrl
         })),
       });
       const batch = created.batch || created;
-      await call('POST', `/v1/batches/${encodeURIComponent(batch.id)}/start-processing`);
+      if (!batch.id) throw new HttpError(502, 'trolley_error', 'Trolley did not return a batch id.');
       const list = batch.payments?.payments || batch.payments || [];
       return { batchId: batch.id, payments: list.map((p) => ({ id: p.id, externalId: p.externalId })) };
+    },
+
+    /** Starts a batch and returns its status. An error does not prove that the batch didn't start. */
+    async startBatch(batchId) {
+      const d = await call('POST', `/v1/batches/${encodeURIComponent(batchId)}/start-processing`);
+      return d.batch?.status || 'processing';
+    },
+
+    async batchStatus(batchId) {
+      const d = await call('GET', `/v1/batches/${encodeURIComponent(batchId)}`);
+      const status = (d.batch || d).status;
+      if (!status) throw new HttpError(502, 'trolley_error', 'Trolley did not return a batch status.');
+      return status;
     },
 
     /** A signed link to Trolley's widget, where a creator adds their payout method and tax form. */
