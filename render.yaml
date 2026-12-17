@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: payoutslite
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: MONGODB_URI
+        sync: false
+      - key: PLATFORM_API_KEY
+        generateValue: true
+      - key: TROLLEY_ACCESS_KEY
+        sync: false
+      - key: TROLLEY_SECRET_KEY
+        sync: false
+      - key: TROLLEY_WEBHOOK_SECRET
+        sync: false

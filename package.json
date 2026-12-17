@@ -1,0 +1,43 @@
+{
+  "name": "payoutslite",
+  "version": "1.0.0",
+  "description": "Creator earnings and payouts through Trolley: refund-window holds, minimum thresholds, batched payouts and webhook settlement.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "lint": "eslint ."
+  },
+  "keywords": [
+    "payouts",
+    "trolley",
+    "marketplace",
+    "creators",
+    "express",
+    "mongodb"
+  ],
+  "author": "Wemida Emmanuel Omoniyi <darewemida@gmail.com>",
+  "license": "MIT",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "mongoose": "^8.24.15",
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
+    "mongodb-memory-server": "^12.0.0",
+    "supertest": "^7.3.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
